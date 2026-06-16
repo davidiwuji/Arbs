@@ -1,0 +1,219 @@
+# docker-compose.yml
+version: "3.9"
+
+x-common-env: &common-env
+  env_file: .env
+  environment:
+    - PYTHONUNBUFFERED=1
+    - PYTHONDONTWRITEBYTECODE=1
+
+x-logging: &default-logging
+  driver: "json-file"
+  options:
+    max-size: "50m"
+    max-file: "5"
+
+services:
+
+  # ---------------------------------------------------------------------------
+  # PostgreSQL
+  # ---------------------------------------------------------------------------
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-betting_odds}
+      POSTGRES_USER: ${POSTGRES_USER:-odds_user}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    ports:
+      - "5432:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-odds_user} -d ${POSTGRES_DB:-betting_odds}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    deploy:
+      resources:
+        limits:
+          memory: 1G
+          cpus: "1.0"
+    logging: *default-logging
+
+  # ---------------------------------------------------------------------------
+  # Redis
+  # ---------------------------------------------------------------------------
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: >
+      redis-server
+      --requirepass ${REDIS_PASSWORD}
+      --maxmemory 512mb
+      --maxmemory-policy allkeys-lru
+      --save 60 1000
+      --appendonly yes
+    volumes:
+      - redis_data:/data
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "-a", "${REDIS_PASSWORD}", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    deploy:
+      resources:
+        limits:
+          memory: 768M
+          cpus: "0.5"
+    logging: *default-logging
+
+  # ---------------------------------------------------------------------------
+  # FastAPI — API server
+  # ---------------------------------------------------------------------------
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    <<: *common-env
+    command: >
+      uvicorn api.main:app
+      --host 0.0.0.0
+      --port 8000
+      --workers 2
+      --log-level warning
+      --access-log
+    ports:
+      - "8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    deploy:
+      resources:
+        limits:
+          memory: 512M
+          cpus: "1.0"
+    logging: *default-logging
+
+  # ---------------------------------------------------------------------------
+  # Celery worker — scraper tasks (gevent pool, high concurrency)
+  # ---------------------------------------------------------------------------
+  celery_worker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    <<: *common-env
+    command: >
+      celery -A workers.celery_app worker
+      --pool=gevent
+      --concurrency=500
+      --queues=live_odds,prematch_odds,default
+      --loglevel=info
+      --logfile=/dev/stdout
+      --without-gossip
+      --without-mingle
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    deploy:
+      resources:
+        limits:
+          # Playwright instances are memory-hungry; 2G prevents OOM kills
+          memory: 2G
+          cpus: "2.0"
+    logging: *default-logging
+    # Xvfb virtual display required for headless Chromium in Docker
+    environment:
+      DISPLAY: ":99"
+    # Start Xvfb before the worker in the same container
+    # CRITICAL: rm -f /tmp/.X99-lock at the very start prevents Xvfb from failing if container crashed
+    entrypoint: >
+      sh -c "
+      rm -f /tmp/.X99-lock &&
+      Xvfb :99 -screen 0 1920x1080x24 -ac &
+      XVFB_PID=$$! &&
+      sleep 2 &&
+      trap 'kill -TERM $$XVFB_PID 2>/dev/null' TERM INT &&
+      celery -A workers.celery_app worker
+      --pool=gevent
+      --concurrency=500
+      --queues=live_odds,prematch_odds,default
+      --loglevel=info
+      --logfile=/dev/stdout
+      --without-gossip
+      --without-mingle
+      "
+
+  # ---------------------------------------------------------------------------
+  # Celery Beat — periodic task scheduler
+  # ---------------------------------------------------------------------------
+  celery_beat:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    <<: *common-env
+    command: >
+      celery -A workers.celery_app beat
+      --loglevel=info
+      --logfile=/dev/stdout
+      --scheduler celery.beat:PersistentScheduler
+      --schedule /tmp/celerybeat-schedule
+    depends_on:
+      - celery_worker
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+          cpus: "0.25"
+    logging: *default-logging
+    volumes:
+      - celerybeat_schedule:/tmp
+
+  # ---------------------------------------------------------------------------
+  # Flower — Celery monitoring UI (optional; disable in prod)
+  # ---------------------------------------------------------------------------
+  flower:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    <<: *common-env
+    command: >
+      celery -A workers.celery_app flower
+      --port=5555
+      --broker=${CELERY_BROKER_URL}
+      --basic_auth=admin:${REDIS_PASSWORD}
+    ports:
+      - "5555:5555"
+    depends_on:
+      - redis
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+          cpus: "0.25"
+    logging: *default-logging
+    profiles:
+      - monitoring  # only starts with: docker-compose --profile monitoring up
+
+volumes:
+  postgres_data:
+  redis_data:
+  celerybeat_schedule:
