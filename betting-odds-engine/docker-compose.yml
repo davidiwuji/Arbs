@@ -134,15 +134,15 @@ services:
     deploy:
       resources:
         limits:
-          # Playwright instances are memory-hungry; 2G prevents OOM kills
           memory: 2G
           cpus: "2.0"
     logging: *default-logging
-    # Xvfb virtual display required for headless Chromium in Docker
+    
+    # --- ADD IT RIGHT HERE IN ENVIRONMENT ---
     environment:
       DISPLAY: ":99"
-    # Start Xvfb before the worker in the same container
-    # CRITICAL: rm -f /tmp/.X99-lock at the very start prevents Xvfb from failing if container crashed
+      PYTHONPATH: "/app" 
+      
     entrypoint: >
       sh -c "
       rm -f /tmp/.X99-lock &&
@@ -159,7 +159,6 @@ services:
       --without-gossip
       --without-mingle
       "
-
   # ---------------------------------------------------------------------------
   # Celery Beat — periodic task scheduler
   # ---------------------------------------------------------------------------
